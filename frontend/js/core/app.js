@@ -1518,7 +1518,7 @@ window.renderLightboxCurrentItem = async function() {
   const currentReqId = ++state.requestId;
 
   // Unload previous video pipeline immediately to free RAM and GPU resources
-  if (video) {
+  if (video && video.getAttribute('src')) {
     video.pause();
     video.removeAttribute('src');
     video.load();
@@ -1535,7 +1535,7 @@ window.renderLightboxCurrentItem = async function() {
       btnExternal.classList.remove('hidden');
       btnExternal.style.display = 'inline-flex';
     }
-    if (meta) meta.textContent = '🎬 Fast Stream (206 Partial Content)';
+    if (meta) meta.textContent = '🎬 Fast Stream (HTTP/1.1 206)';
     if (timeCur) timeCur.textContent = '00:00';
     if (timeDur) timeDur.textContent = '00:00';
     if (seekSlider) seekSlider.value = 0;
@@ -1543,6 +1543,7 @@ window.renderLightboxCurrentItem = async function() {
 
     if (video) {
       video.classList.remove('hidden');
+      video.preload = 'auto';
       const cleanPath = filePath.replace(/\\/g, '/');
       let streamSrc = cleanPath.startsWith('file://') ? cleanPath : `file:///${cleanPath}`;
 
@@ -1564,14 +1565,27 @@ window.renderLightboxCurrentItem = async function() {
         const speedSel = document.getElementById('video-speed-select');
         if (speedSel) video.playbackRate = parseFloat(speedSel.value) || 1.0;
 
+        let lastCurStr = '00:00';
         video.onplay = () => { if (playIcon) playIcon.textContent = '⏸'; };
         video.onpause = () => { if (playIcon) playIcon.textContent = '▶'; };
         video.onended = () => { if (playIcon) playIcon.textContent = '▶'; };
+        video.onwaiting = () => { if (meta) meta.textContent = '⏳ Buffering stream…'; };
+        video.onseeking = () => { if (meta) meta.textContent = '⏩ Seeking…'; };
+        video.onseeked = () => { if (meta) meta.textContent = '🎬 Fast Stream (HTTP/1.1 206)'; };
+        video.onplaying = () => { if (meta) meta.textContent = '🎬 Fast Stream (HTTP/1.1 206)'; };
+        video.oncanplay = () => { if (meta) meta.textContent = '🎬 Fast Stream (HTTP/1.1 206)'; };
+        video.onerror = () => {
+          if (meta) meta.textContent = '⚠️ Codec unsupported in WebView — use Open in Player';
+        };
         video.onloadedmetadata = () => {
           if (timeDur) timeDur.textContent = formatMediaTime(video.duration);
         };
         video.ontimeupdate = () => {
-          if (timeCur) timeCur.textContent = formatMediaTime(video.currentTime);
+          const curStr = formatMediaTime(video.currentTime);
+          if (timeCur && curStr !== lastCurStr) {
+            lastCurStr = curStr;
+            timeCur.textContent = curStr;
+          }
           if (seekSlider && !video._isUserSeeking && video.duration) {
             seekSlider.value = (video.currentTime / video.duration) * 100;
           }
