@@ -5,4 +5,5 @@ opencv-python
 Pillow
 openpyxl
 pypdfium2
+cryptography<47
 pyinstaller
