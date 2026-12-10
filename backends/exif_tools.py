@@ -43,35 +43,76 @@ _TIMESTAMP_CACHE = {}
 # -----------------------------------------------------------------------------
 # QUICKTIME / MP4 CREATION TIME PARSER (Pure Python, Zero Dependency)
 # -----------------------------------------------------------------------------
+def _parse_mvhd_from_bytes(buf):
+    """Extracts Unix timestamp from an 'mvhd' box payload inside buf."""
+    mvhd_idx = buf.find(b'mvhd')
+    if mvhd_idx == -1 or mvhd_idx < 4 or mvhd_idx + 16 > len(buf):
+        return None
+    version = buf[mvhd_idx + 4]
+    if version == 1:
+        if mvhd_idx + 16 > len(buf):
+            return None
+        creation_time = struct.unpack('>Q', buf[mvhd_idx + 8 : mvhd_idx + 16])[0]
+    else:
+        creation_time = struct.unpack('>I', buf[mvhd_idx + 8 : mvhd_idx + 12])[0]
+
+    # MP4 timestamps are seconds since Jan 1, 1904 UTC.
+    # Difference between 1970-01-01 and 1904-01-01 is 2,082,844,800 seconds.
+    epoch_diff = 2082844800
+    if creation_time > epoch_diff:
+        unix_time = creation_time - epoch_diff
+        # Sanity check: between year 2000 and 2040
+        if 946684800 <= unix_time <= 2208988800:
+            return float(unix_time)
+    return None
+
+
 def get_mp4_creation_time(filepath):
     """
     Parses the standard ISO/IEC 14496-12 Movie Header ('mvhd') box inside MP4/MOV files
-    to extract the creation timestamp.
+    to extract the creation timestamp. Walks top-level ISO BMFF boxes so 'moov' is found
+    even when located at the end of multi-GB files after 'mdat'.
     Returns float unix timestamp or None on failure.
     """
     try:
+        file_size = os.path.getsize(filepath)
         with open(filepath, 'rb') as f:
-            # Search within first 1MB of file where 'moov' atom typically resides
+            offset = 0
+            boxes_walked = 0
+            while offset + 8 <= file_size and boxes_walked < 128:
+                f.seek(offset)
+                header = f.read(8)
+                if len(header) < 8:
+                    break
+                box_size, box_type = struct.unpack('>I4s', header)
+                hdr_len = 8
+                if box_size == 1:
+                    ext_hdr = f.read(8)
+                    if len(ext_hdr) < 8:
+                        break
+                    box_size = struct.unpack('>Q', ext_hdr)[0]
+                    hdr_len = 16
+                elif box_size == 0:
+                    box_size = file_size - offset
+
+                if box_size < hdr_len:
+                    break
+
+                if box_type == b'moov':
+                    read_len = min(box_size - hdr_len, 4 * 1024 * 1024)
+                    moov_data = f.read(read_len)
+                    ts = _parse_mvhd_from_bytes(moov_data)
+                    if ts is not None:
+                        return ts
+                    break
+
+                offset += box_size
+                boxes_walked += 1
+
+            # Fallback: scan first 1MB if top-level box walk didn't find moov
+            f.seek(0)
             chunk = f.read(1024 * 1024)
-            mvhd_idx = chunk.find(b'mvhd')
-            if mvhd_idx != -1 and mvhd_idx >= 4:
-                # Version of mvhd is at mvhd_idx + 4
-                version = chunk[mvhd_idx + 4]
-                if version == 1:
-                    # 64-bit creation time at mvhd_idx + 8
-                    creation_time = struct.unpack('>Q', chunk[mvhd_idx + 8 : mvhd_idx + 16])[0]
-                else:
-                    # 32-bit creation time at mvhd_idx + 8
-                    creation_time = struct.unpack('>I', chunk[mvhd_idx + 8 : mvhd_idx + 12])[0]
-                
-                # MP4 timestamps are seconds since Jan 1, 1904 UTC.
-                # Difference between 1970-01-01 and 1904-01-01 is 2,082,844,800 seconds.
-                epoch_diff = 2082844800
-                if creation_time > epoch_diff:
-                    unix_time = creation_time - epoch_diff
-                    # Sanity check: between year 2000 and 2040
-                    if 946684800 <= unix_time <= 2208988800:
-                        return float(unix_time)
+            return _parse_mvhd_from_bytes(chunk)
     except Exception:
         pass
     return None
@@ -335,11 +376,74 @@ def make_exif_sort_key(filepath):
     ext = os.path.splitext(bname)[1].lower()
     is_sidecar = 1 if ext in SIDECAR_EXTENSIONS else 0
     
-    match = re.search(r'\d+', bname)
-    num = int(match.group()) if match else 0
+    _, seq_num, _, _, _ = parse_sequence_tokens(bname)
+    num = seq_num if seq_num is not None else 0
     
     ts = get_media_capture_timestamp(filepath)
     return (ts, num, is_sidecar, bname.lower())
+
+
+def sort_media_files_chronologically(filepaths):
+    """
+    Sorts a list of media + sidecar filepaths in true chronological/sequence order:
+    - Groups files by (prefix, is_video) series so sidecars stay attached to their parent clip.
+    - Detects genuine sequence rollovers (600 / 9999) via detect_series_rollover().
+    - Within any non-rolled-over series (or within each rollover cycle), enforces strict
+      ascending sequence order (e.g. 234 -> 237 -> 247) so filesystem mtime differences
+      or equal timestamps never shuffle clips out of order.
+    - Interleaves different series/media types chronologically by monotonic timestamp.
+    """
+    if len(filepaths) <= 1:
+        return list(filepaths)
+
+    series_groups = defaultdict(list)
+    for fp in filepaths:
+        bname = os.path.basename(fp)
+        prefix, seq_num, seq_len, suffix, ext = parse_sequence_tokens(bname)
+        ext_lower = ext.lower()
+        is_sidecar = 1 if ext_lower in SIDECAR_EXTENSIONS else 0
+        is_video_group = 1 if (ext_lower in VIDEO_EXTENSIONS or ext_lower in {'.xml', '.lrf', '.thm', '.srt', '.pkf'}) else 0
+        ts = get_media_capture_timestamp(fp)
+        item = {
+            'filepath': fp,
+            'bname_lower': bname.lower(),
+            'prefix': prefix.upper(),
+            'seq_num': seq_num if seq_num is not None else -1,
+            'seq_len': seq_len,
+            'is_sidecar': is_sidecar,
+            'is_video_group': is_video_group,
+            'timestamp': ts,
+        }
+        series_groups[(item['prefix'], item['is_video_group'])].append(item)
+
+    enriched = []
+    for _, items in series_groups.items():
+        # Partition primary media items for rollover detection; fall back if no sequence numbers
+        numbered = [it for it in items if it['seq_num'] >= 0 and it['is_sidecar'] == 0]
+        if len(numbered) >= 2:
+            cycles = detect_series_rollover(numbered)
+        else:
+            cycles = [numbered] if numbered else []
+
+        # Map (seq_num) -> (cycle_idx, anchor_ts)
+        seq_to_cycle = {}
+        for c_idx, cycle in enumerate(cycles):
+            cycle_sorted = sorted(cycle, key=lambda x: (x['seq_num'], x['bname_lower']))
+            last_ts = 0.0
+            for it in cycle_sorted:
+                eff_ts = max(last_ts, it['timestamp'])
+                last_ts = eff_ts
+                seq_to_cycle[it['seq_num']] = (c_idx, eff_ts)
+
+        for it in items:
+            if it['seq_num'] in seq_to_cycle:
+                c_idx, eff_ts = seq_to_cycle[it['seq_num']]
+            else:
+                c_idx, eff_ts = (0, it['timestamp'])
+            enriched.append((eff_ts, c_idx, it['seq_num'], it['is_sidecar'], it['bname_lower'], it['filepath']))
+
+    enriched.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+    return [x[5] for x in enriched]
 
 
 # Convenience alias

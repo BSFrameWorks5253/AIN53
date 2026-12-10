@@ -889,13 +889,20 @@ def map_files_to_contributors(src_dir, contributor_series, ordered_contributors,
         if not assigned:
             unassigned_files.append(f)
 
+    def _sort_chronologically(file_list):
+        try:
+            from backends.exif_tools import sort_media_files_chronologically
+            return sort_media_files_chronologically(file_list)
+        except Exception:
+            return sorted(file_list, key=sort_key)
+
     for cont in contrib_files_dict:
-        contrib_files_dict[cont].sort(key=sort_key)
+        contrib_files_dict[cont] = _sort_chronologically(contrib_files_dict[cont])
 
     if unassigned_files and ordered_contributors:
         first_cont = ordered_contributors[0]
         contrib_files_dict[first_cont].extend(unassigned_files)
-        contrib_files_dict[first_cont].sort(key=sort_key)
+        contrib_files_dict[first_cont] = _sort_chronologically(contrib_files_dict[first_cont])
 
     return contrib_files_dict, conflicts, has_conflict
 
